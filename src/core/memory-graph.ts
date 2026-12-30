@@ -4,6 +4,8 @@
 import { readFile, writeFile } from "fs/promises";
 import { join } from "path";
 import { fetchEmbedding, ensureMcpDataDir } from "./embeddings.js";
+import { getLongMemoryProvider, isLongMemoryEnabled, longMemoryUserId, getLongMemoryRecallItems } from "./longmemory-provider.js";
+import type { LongMemoryRecallItem } from "./longmemory-provider.js";
 
 export type NodeType = "concept" | "file" | "symbol" | "note";
 export type RelationType = "relates_to" | "depends_on" | "implements" | "references" | "similar_to" | "contains";
@@ -61,6 +63,45 @@ let saveTimeout = new Map<string, ReturnType<typeof setTimeout>>();
 
 function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function mirrorToLongMemory(node: MemoryNode): Promise<void> {
+  if (!isLongMemoryEnabled()) return;
+  const provider = await getLongMemoryProvider();
+  await provider.ingest({ user_id: longMemoryUserId(), text: `[${node.type}] ${node.label}\n${node.content}` });
+}
+
+function toLongMemoryNode(item: LongMemoryRecallItem): MemoryNode | null {
+  const source = item.node;
+  if (!source?.id) return null;
+  const content = source.content?.raw ?? source.content?.summary ?? source.content?.canonical ?? "";
+  const label = content.split(/\r?\n/)[0]?.slice(0, 80) || source.id;
+  const recordedAt = source.temporal?.recorded_at ?? source.temporal?.observed_at ?? Date.now();
+  return {
+    id: source.id,
+    type: "note",
+    label,
+    content,
+    embedding: Array.isArray(source.vectors?.semantic) ? source.vectors.semantic : [],
+    createdAt: recordedAt,
+    lastAccessed: Date.now(),
+    accessCount: 1,
+    metadata: {},
+  };
+}
+
+async function recallLongMemory(query: string, topK: number): Promise<TraversalResult[]> {
+  if (!isLongMemoryEnabled()) return [];
+  const provider = await getLongMemoryProvider();
+  const result = await provider.recall({ text: query, mode: "strict" });
+  return getLongMemoryRecallItems(result)
+    .map((item) => {
+      const node = toLongMemoryNode(item);
+      if (!node) return null;
+      return { node, depth: 0, pathRelations: [] as string[], relevanceScore: Math.round((item.score ?? 0) * 1000) / 10 };
+    })
+    .filter((item): item is TraversalResult => item !== null)
+    .slice(0, topK);
 }
 
 function cosine(a: number[], b: number[]): number {
@@ -133,6 +174,7 @@ export async function upsertNode(rootDir: string, type: NodeType, label: string,
     if (metadata) Object.assign(existing.metadata, metadata);
     existing.embedding = (await fetchEmbedding(`${label} ${content}`))[0];
     scheduleSave(rootDir);
+    await mirrorToLongMemory(existing);
     return existing;
   }
 
@@ -149,6 +191,7 @@ export async function upsertNode(rootDir: string, type: NodeType, label: string,
   };
   graph.nodes[node.id] = node;
   scheduleSave(rootDir);
+  await mirrorToLongMemory(node);
   return node;
 }
 
@@ -183,7 +226,8 @@ export async function createRelation(rootDir: string, sourceId: string, targetId
 export async function searchGraph(rootDir: string, query: string, maxDepth: number = 1, topK: number = 5, edgeFilter?: RelationType[]): Promise<GraphSearchResult> {
   const graph = await loadGraph(rootDir);
   const nodes = Object.values(graph.nodes);
-  if (nodes.length === 0) return { direct: [], neighbors: [], totalNodes: 0, totalEdges: 0 };
+  const longMemoryHits = await recallLongMemory(query, topK);
+  if (nodes.length === 0) return { direct: longMemoryHits, neighbors: [], totalNodes: longMemoryHits.length, totalEdges: 0 };
 
   const [queryVec] = await fetchEmbedding(query);
   const scored = nodes.map(n => ({ node: n, score: cosine(queryVec, n.embedding) }))
@@ -207,12 +251,17 @@ export async function searchGraph(rootDir: string, query: string, maxDepth: numb
   }
 
   neighborResults.sort((a, b) => b.relevanceScore - a.relevanceScore);
+  const mergedDirect = [...directHits];
+  for (const hit of longMemoryHits) {
+    if (!mergedDirect.some((entry) => entry.node.id === hit.node.id)) mergedDirect.push(hit);
+  }
+  mergedDirect.sort((a, b) => b.relevanceScore - a.relevanceScore);
 
   scheduleSave(rootDir);
   return {
-    direct: directHits,
+    direct: mergedDirect.slice(0, topK),
     neighbors: neighborResults.slice(0, topK * 2),
-    totalNodes: nodes.length,
+    totalNodes: nodes.length + longMemoryHits.length,
     totalEdges: Object.keys(graph.edges).length,
   };
 }
